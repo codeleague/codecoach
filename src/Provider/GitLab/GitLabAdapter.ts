@@ -93,11 +93,10 @@ export class GitLabAdapter implements VCSAdapter {
   }
 
   private threadCommentKey(note: GitLabDiscussionNote): string {
-    const file = note.position?.newPath ?? '';
-    const newLine = note.position?.newLine;
-    const line =
-      newLine === null || newLine === undefined ? 0 : parseInt(String(newLine), 10);
-    return this.generateCommentKey(file, Number.isNaN(line) ? 0 : line, note.body);
+    const file = note.position?.new_path ?? '';
+    const newLine = note.position?.new_line;
+    const line = newLine === null || newLine === undefined ? 0 : newLine;
+    return this.generateCommentKey(file, line, note.body);
   }
 
   private generateCommentKey(file: string, line: number, text: string): string {
@@ -273,10 +272,9 @@ export class GitLabAdapter implements VCSAdapter {
         succeeded++;
       } catch (error: unknown) {
         failed++;
-        const errorObj = error as { message?: string; status?: number };
+        const message = error instanceof Error ? error.message : String(error);
         Log.warn('Failed to delete or resolve during comment cleanup', {
-          status: errorObj.status,
-          error: errorObj.message ?? String(error),
+          error: message,
         });
       }
     }

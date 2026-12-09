@@ -12,6 +12,22 @@ import { Gitlab } from '@gitbeaker/rest';
 import { configs } from '../../Config';
 import { Log } from '../../Logger';
 
+function httpStatusFromGitbeakerError(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null || !('cause' in error)) {
+    return undefined;
+  }
+  const cause = (error as { cause?: { response?: { status?: number } } }).cause;
+  return cause?.response?.status;
+}
+
+function isNotFoundGitbeakerError(error: unknown): boolean {
+  return httpStatusFromGitbeakerError(error) === 404;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export class GitLabMRService implements IGitLabMRService {
   private readonly projectId: number;
   private readonly mrIid: number;
@@ -66,14 +82,15 @@ export class GitLabMRService implements IGitLabMRService {
     try {
       await this.api.MergeRequestNotes.remove(this.projectId, this.mrIid, noteId);
     } catch (error: unknown) {
-      const errorObj = error as { message?: string; status?: number };
-      if (errorObj.message === 'Not Found' || errorObj.status === 404) {
-        Log.warn(`Note ${noteId} not found, skipping deletion`);
+      if (isNotFoundGitbeakerError(error)) {
+        Log.warn(`Note ${noteId} not found, skipping deletion`, {
+          status: 404,
+        });
         return;
       }
       Log.warn(`Failed to delete note ${noteId}`, {
-        status: errorObj.status,
-        error: errorObj.message,
+        status: httpStatusFromGitbeakerError(error),
+        error: errorMessage(error),
       });
       throw error;
     }
@@ -90,8 +107,8 @@ export class GitLabMRService implements IGitLabMRService {
     discussionId: string,
     botUserId: number,
   ): Promise<void> {
-    const discussion = await this.getDiscussion(discussionId);
-    if (!discussion.notes || discussion.notes.length === 0) {
+    const discussion = await this.getDiscussionOrSkipOnNotFound(discussionId, 'deletion');
+    if (!discussion?.notes?.length) {
       return;
     }
 
@@ -111,25 +128,55 @@ export class GitLabMRService implements IGitLabMRService {
         true,
       );
     } catch (error: unknown) {
-      const errorObj = error as { message?: string; status?: number };
-      if (errorObj.message === 'Not Found' || errorObj.status === 404) {
-        Log.warn(`Discussion ${discussionId} not found, skipping resolve`);
+      if (isNotFoundGitbeakerError(error)) {
+        Log.warn(`Discussion ${discussionId} not found, skipping resolve`, {
+          status: 404,
+        });
         return;
       }
       Log.warn(`Failed to resolve discussion ${discussionId}`, {
-        status: errorObj.status,
-        error: errorObj.message,
+        status: httpStatusFromGitbeakerError(error),
+        error: errorMessage(error),
       });
       throw error;
     }
   }
 
-  private async getDiscussion(discussionId: string): Promise<GitLabDiscussion> {
-    return (await this.api.MergeRequestDiscussions.show(
-      this.projectId,
-      this.mrIid,
-      discussionId,
-    )) as GitLabDiscussion;
+  private async getDiscussionOrSkipOnNotFound(
+    discussionId: string,
+    action: 'deletion' | 'resolve',
+  ): Promise<GitLabDiscussion | undefined> {
+    try {
+      return (await this.api.MergeRequestDiscussions.show(
+        this.projectId,
+        this.mrIid,
+        discussionId,
+      )) as GitLabDiscussion;
+    } catch (error: unknown) {
+      if (this.logDiscussionShowNotFound(discussionId, action, error)) {
+        return undefined;
+      }
+      Log.warn(`Failed to show discussion ${discussionId}`, {
+        status: httpStatusFromGitbeakerError(error),
+        error: errorMessage(error),
+      });
+      throw error;
+    }
+  }
+
+  private logDiscussionShowNotFound(
+    discussionId: string,
+    action: 'deletion' | 'resolve',
+    error: unknown,
+  ): boolean {
+    if (!isNotFoundGitbeakerError(error)) {
+      return false;
+    }
+    const verb = action === 'deletion' ? 'skipping deletion' : 'skipping resolve';
+    Log.warn(`Discussion ${discussionId} not found, ${verb}`, {
+      status: 404,
+    });
+    return true;
   }
 
   // github can do someone fancy shit here we cant

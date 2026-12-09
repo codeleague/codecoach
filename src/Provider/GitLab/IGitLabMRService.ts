@@ -2,9 +2,9 @@ import { MergeRequestNoteSchema, MergeRequestDiffVersionsSchema } from '@gitbeak
 import { Diff } from '../../Git/@types/PatchTypes';
 
 export interface GitLabDiscussionNotePosition {
-  newPath?: string;
-  newLine?: string | null;
-  oldPath?: string;
+  new_path?: string;
+  new_line?: number | null;
+  old_path?: string;
 }
 
 export interface GitLabDiscussionNote {
