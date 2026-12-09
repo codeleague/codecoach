@@ -1,16 +1,29 @@
 import { VCSAdapter } from '../@interfaces/VCSAdapter';
 import { Diff } from '../../Git/@types/PatchTypes';
 import { Log } from '../../Logger';
-import { IGitLabMRService } from './IGitLabMRService';
+import {
+  GitLabDiscussion,
+  GitLabDiscussionNote,
+  IGitLabMRService,
+} from './IGitLabMRService';
 import { MergeRequestDiffVersionsSchema } from '@gitbeaker/core';
 import { IAnalyzerBot } from '../../AnalyzerBot/@interfaces/IAnalyzerBot';
 import { Comment } from '../../AnalyzerBot/@types/CommentTypes';
 
+interface TrackedInlineThread {
+  discussionId: string;
+  firstNoteId: number;
+  resolvable: boolean;
+  resolved: boolean;
+  notes: Array<{ id: number; author: { id: number } }>;
+}
+
 export class GitLabAdapter implements VCSAdapter {
   private latestMrVersion: MergeRequestDiffVersionsSchema;
+  private tokenUserId: number;
   private existingComments: Set<string> = new Set();
   private existingCommentIds: Map<string, number> = new Map();
-  private existingDiscussionIds: Map<string, string> = new Map();
+  private existingInlineThreads: Map<string, TrackedInlineThread[]> = new Map();
 
   constructor(private readonly mrService: IGitLabMRService) {}
 
@@ -23,49 +36,76 @@ export class GitLabAdapter implements VCSAdapter {
     ]);
 
     this.latestMrVersion = latestVersion;
+    this.tokenUserId = userId;
 
-    // Store existing bot comments and their IDs
     notes
       .filter(
-        (note: { author: { id: number }; system: boolean }) =>
-          note.author.id === userId && !note.system,
+        (note: { author: { id: number }; system: boolean; type?: string }) =>
+          note.author.id === userId && !note.system && note.type !== 'DiffNote',
       )
       .forEach((note: { id: number; body: string }) => {
         this.existingComments.add(note.body);
         this.existingCommentIds.set(note.body, note.id);
       });
 
-    // Store existing discussions and their IDs
-    discussions
-      .filter(
-        (discussion: { notes?: Array<{ author: { id: number } }> }) =>
-          discussion.notes &&
-          discussion.notes.some(
-            (note: { author: { id: number } }) => note.author.id === userId,
-          ),
-      )
-      .forEach(
-        (discussion: {
-          id: string;
-          notes?: Array<{ author: { id: number }; body: string }>;
-        }) => {
-          if (discussion.notes) {
-            discussion.notes
-              .filter((note: { author: { id: number } }) => note.author.id === userId)
-              .forEach((note: { body: string }) => {
-                const commentKey = this.generateCommentKey('', 0, note.body);
-                this.existingComments.add(commentKey);
-                this.existingDiscussionIds.set(commentKey, discussion.id);
-              });
-          }
-        },
-      );
+    for (const discussion of discussions) {
+      this.trackCodecoachInlineThread(discussion, userId);
+    }
 
     Log.debug(`Found ${this.existingComments.size} existing CodeCoach comments`);
   }
 
+  private trackCodecoachInlineThread(discussion: GitLabDiscussion, userId: number): void {
+    if (discussion.individual_note) {
+      return;
+    }
+
+    const firstNote = discussion.notes?.[0];
+    if (!this.isCodecoachInlineFirstNote(firstNote, userId)) {
+      return;
+    }
+
+    const commentKey = this.threadCommentKey(firstNote);
+    const thread: TrackedInlineThread = {
+      discussionId: discussion.id,
+      firstNoteId: firstNote.id,
+      resolvable: discussion.resolvable ?? firstNote.resolvable ?? false,
+      resolved: discussion.resolved ?? firstNote.resolved ?? false,
+      notes: (discussion.notes ?? []).map((n) => ({ id: n.id, author: n.author })),
+    };
+
+    const existing = this.existingInlineThreads.get(commentKey) ?? [];
+    existing.push(thread);
+    this.existingInlineThreads.set(commentKey, existing);
+    this.existingComments.add(commentKey);
+  }
+
+  private isCodecoachInlineFirstNote(
+    note: GitLabDiscussionNote | undefined,
+    userId: number,
+  ): note is GitLabDiscussionNote {
+    return (
+      note !== undefined &&
+      note.type === 'DiffNote' &&
+      !note.system &&
+      note.author.id === userId
+    );
+  }
+
+  private threadCommentKey(note: GitLabDiscussionNote): string {
+    const file = note.position?.newPath ?? '';
+    const newLine = note.position?.newLine;
+    const line =
+      newLine === null || newLine === undefined ? 0 : parseInt(String(newLine), 10);
+    return this.generateCommentKey(file, Number.isNaN(line) ? 0 : line, note.body);
+  }
+
   private generateCommentKey(file: string, line: number, text: string): string {
     return `${file}:${line}:${text}`;
+  }
+
+  private isBotOnlyThread(thread: TrackedInlineThread, botUserId: number): boolean {
+    return thread.notes.every((note) => note.author.id === botUserId);
   }
 
   async createComment(comment: string): Promise<void> {
@@ -129,21 +169,75 @@ export class GitLabAdapter implements VCSAdapter {
   private prepareCommentsForDeletion(currentIssueKeys: Set<string>): Promise<void>[] {
     const commentsToDelete: Promise<void>[] = [];
 
-    // Check regular comments
     this.existingCommentIds.forEach((commentId, commentText) => {
       if (!currentIssueKeys.has(commentText)) {
         this.addCommentDeletion(commentId, commentText, commentsToDelete);
       }
     });
 
-    // Check discussion comments
-    this.existingDiscussionIds.forEach((discussionId, commentKey) => {
-      if (!currentIssueKeys.has(commentKey)) {
-        this.addDiscussionDeletion(discussionId, commentKey, commentsToDelete);
+    this.existingInlineThreads.forEach((threads, commentKey) => {
+      const sorted = [...threads].sort((a, b) => a.firstNoteId - b.firstNoteId);
+
+      if (currentIssueKeys.has(commentKey)) {
+        this.enqueueDuplicateThreadCleanup(sorted, commentsToDelete);
+      } else {
+        for (const thread of sorted) {
+          this.enqueueOutdatedThreadCleanup(thread, commentsToDelete);
+        }
+        this.existingComments.delete(commentKey);
+        this.existingInlineThreads.delete(commentKey);
       }
     });
 
     return commentsToDelete;
+  }
+
+  private enqueueDuplicateThreadCleanup(
+    sortedThreads: TrackedInlineThread[],
+    commentsToDelete: Promise<void>[],
+  ): void {
+    for (const thread of sortedThreads.slice(1)) {
+      if (this.isBotOnlyThread(thread, this.tokenUserId)) {
+        commentsToDelete.push(
+          this.mrService.deleteBotAuthoredNotesInDiscussion(
+            thread.discussionId,
+            this.tokenUserId,
+          ),
+        );
+      } else {
+        this.enqueueResolve(thread, commentsToDelete);
+      }
+    }
+  }
+
+  private enqueueOutdatedThreadCleanup(
+    thread: TrackedInlineThread,
+    commentsToDelete: Promise<void>[],
+  ): void {
+    if (this.isBotOnlyThread(thread, this.tokenUserId)) {
+      commentsToDelete.push(
+        this.mrService.deleteBotAuthoredNotesInDiscussion(
+          thread.discussionId,
+          this.tokenUserId,
+        ),
+      );
+      return;
+    }
+
+    if (thread.resolved) {
+      return;
+    }
+
+    this.enqueueResolve(thread, commentsToDelete);
+  }
+
+  private enqueueResolve(
+    thread: TrackedInlineThread,
+    commentsToDelete: Promise<void>[],
+  ): void {
+    if (thread.resolvable && !thread.resolved) {
+      commentsToDelete.push(this.mrService.resolveDiscussion(thread.discussionId));
+    }
   }
 
   private addCommentDeletion(
@@ -158,20 +252,6 @@ export class GitLabAdapter implements VCSAdapter {
     }
     this.existingComments.delete(commentText);
     this.existingCommentIds.delete(commentText);
-  }
-
-  private addDiscussionDeletion(
-    discussionId: string,
-    commentKey: string,
-    commentsToDelete: Promise<void>[],
-  ): void {
-    if (discussionId && typeof discussionId === 'string') {
-      commentsToDelete.push(this.mrService.deleteDiscussion(discussionId));
-    } else {
-      Log.warn(`Invalid discussion ID found: ${discussionId}, skipping deletion`);
-    }
-    this.existingComments.delete(commentKey);
-    this.existingDiscussionIds.delete(commentKey);
   }
 
   private async executeCommentDeletions(
@@ -193,8 +273,10 @@ export class GitLabAdapter implements VCSAdapter {
         succeeded++;
       } catch (error: unknown) {
         failed++;
-        Log.debug('Failed to delete individual comment', {
-          error: error instanceof Error ? error.message : String(error),
+        const errorObj = error as { message?: string; status?: number };
+        Log.warn('Failed to delete or resolve during comment cleanup', {
+          status: errorObj.status,
+          error: errorObj.message ?? String(error),
         });
       }
     }
