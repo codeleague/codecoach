@@ -223,6 +223,27 @@ describe('VCS: GitLab', () => {
     expect(service.listAllDiscussions).toHaveBeenCalled();
   });
 
+  it('matches inline threads when GitLab strips trailing whitespace from the note body', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+    const bodyWithoutTrailingWhitespace = warningComment.text.replace(/\s+$/, '');
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-trimmed-body',
+        noteId: 15,
+        file: warningComment.file,
+        line: warningComment.line,
+        body: bodyWithoutTrailingWhitespace,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, configs);
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.createMRDiscussion).not.toHaveBeenCalled();
+  });
+
   it('does not repost a finding that already has a bot thread at the same file and line', async () => {
     const service = new MrServiceMock();
     const warningComment = commentForLint(touchFileWarning);

@@ -100,7 +100,11 @@ export class GitLabAdapter implements VCSAdapter {
   }
 
   private generateCommentKey(file: string, line: number, text: string): string {
-    return `${file}:${line}:${text}`;
+    return `${file}:${line}:${this.normalizeInlineCommentBody(text)}`;
+  }
+
+  private normalizeInlineCommentBody(text: string): string {
+    return text.replace(/\s+$/, '');
   }
 
   private isBotOnlyThread(thread: TrackedInlineThread, botUserId: number): boolean {
