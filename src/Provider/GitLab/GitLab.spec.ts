@@ -1,4 +1,4 @@
-import { IGitLabMRService } from './IGitLabMRService';
+import { GitLabDiscussion, IGitLabMRService } from './IGitLabMRService';
 import {
   mockTouchDiff,
   touchFileError,
@@ -11,8 +11,11 @@ import { ConfigArgument } from '../../Config';
 import { VCSEngine } from '../CommonVCS/VCSEngine';
 import { GitLabAdapter } from './GitLabAdapter';
 import { AnalyzerBot } from '../../AnalyzerBot/AnalyzerBot';
+import { LintItem } from '../../Parser';
+import { Log } from '../../Logger';
 
 const mockCurrentUserId = 123456;
+const otherUserId = 999001;
 
 const mockNotes = [
   {
@@ -39,7 +42,8 @@ class MrServiceMock implements IGitLabMRService {
   createNote = jest.fn().mockResolvedValue(undefined);
   deleteNote = jest.fn().mockResolvedValue(undefined);
   listAllDiscussions = jest.fn().mockResolvedValue([]);
-  deleteDiscussion = jest.fn().mockResolvedValue(undefined);
+  deleteBotAuthoredNotesInDiscussion = jest.fn().mockResolvedValue(undefined);
+  resolveDiscussion = jest.fn().mockResolvedValue(undefined);
   diff = jest.fn().mockResolvedValue([mockTouchDiff]);
   getCurrentUserId = jest.fn().mockResolvedValue(mockCurrentUserId);
   getLatestVersion = jest.fn().mockResolvedValue(mockVersion);
@@ -51,6 +55,48 @@ const configs = {
   failOnWarnings: false,
   suppressRules: [] as Array<string>,
 } as ConfigArgument;
+
+function commentForLint(item: LintItem) {
+  const bot = new AnalyzerBot({ suppressRules: [], failOnWarnings: false });
+  bot.analyze([item], [mockTouchDiff]);
+  const comment = bot.comments[0];
+  return {
+    ...comment,
+    key: `${comment.file}:${comment.line}:${comment.text}`,
+  };
+}
+
+function botDiffNoteDiscussion(options: {
+  discussionId: string;
+  noteId: number;
+  file: string;
+  line: number | null;
+  body: string;
+  resolved?: boolean;
+  resolvable?: boolean;
+  extraNotes?: GitLabDiscussion['notes'];
+}): GitLabDiscussion {
+  const firstNote = {
+    id: options.noteId,
+    type: 'DiffNote',
+    system: false,
+    body: options.body,
+    author: { id: mockCurrentUserId },
+    position: {
+      newPath: options.file,
+      newLine: options.line === null ? null : String(options.line),
+    },
+    resolvable: options.resolvable ?? true,
+    resolved: options.resolved ?? false,
+  };
+  return {
+    id: options.discussionId,
+    individual_note: false,
+    resolvable: options.resolvable ?? true,
+    resolved: options.resolved ?? false,
+    notes: [firstNote, ...(options.extraNotes ?? [])],
+  };
+}
 
 function createGitLab(service: IGitLabMRService, configs: ConfigArgument) {
   return new VCSEngine(configs, new AnalyzerBot(configs), new GitLabAdapter(service));
@@ -90,18 +136,17 @@ describe('VCS: GitLab', () => {
 
   it('should not create duplicate comments and should create new unique comments', async () => {
     const service = new MrServiceMock();
+    const errorComment = commentForLint(touchFileError);
+    const warningComment = commentForLint(touchFileWarning);
 
-    // Pre-populate with an existing comment for the error
-    const existingErrorText = `${touchFileError.source}:${touchFileError.line}::rotating_light: ${touchFileError.msg}  \n`;
-
-    service.listAllNotes.mockResolvedValue([
-      ...mockNotes,
-      {
-        id: 4,
-        author: { id: mockCurrentUserId },
-        system: false,
-        body: existingErrorText,
-      },
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-error',
+        noteId: 4,
+        file: errorComment.file,
+        line: errorComment.line,
+        body: errorComment.text,
+      }),
     ]);
 
     const gitLab = createGitLab(service, configs);
@@ -110,9 +155,9 @@ describe('VCS: GitLab', () => {
     expect(service.createMRDiscussion).toHaveBeenCalledTimes(1);
     expect(service.createMRDiscussion).toHaveBeenCalledWith(
       mockVersion,
-      touchFileWarning.source,
-      touchFileWarning.line,
-      expect.any(String),
+      warningComment.file,
+      warningComment.line,
+      warningComment.text,
     );
   });
 
@@ -130,7 +175,6 @@ describe('VCS: GitLab', () => {
     const service = new MrServiceMock();
     const gitLab = createGitLab(service, configs);
 
-    // Set up mock with existing summary comment
     const existingSummaryComment =
       '## CodeCoach reports 1 issue\n:rotating_light: 0 error\n:warning: 1 warning';
     service.listAllNotes.mockResolvedValue([
@@ -153,10 +197,394 @@ describe('VCS: GitLab', () => {
 
     await gitLab.report([touchFileWarning]);
 
-    // With the new approach, we use selective deletion based on current issues
     expect(service.listAllNotes).toHaveBeenCalled();
     expect(service.listAllDiscussions).toHaveBeenCalled();
-    // deleteNote and deleteDiscussion will be called for outdated comments
+  });
+
+  it('does not repost a finding that already has a bot thread at the same file and line', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-1',
+        noteId: 10,
+        file: warningComment.file,
+        line: warningComment.line,
+        body: warningComment.text,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.createMRDiscussion).not.toHaveBeenCalled();
+  });
+
+  it('does not repost a finding whose bot thread a person resolved', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-resolved',
+        noteId: 11,
+        file: warningComment.file,
+        line: warningComment.line,
+        body: warningComment.text,
+        resolved: true,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, configs);
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.createMRDiscussion).not.toHaveBeenCalled();
+  });
+
+  it('keeps the oldest of several bot threads with the same file, line and body and deletes the rest', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-newer',
+        noteId: 30,
+        file: warningComment.file,
+        line: warningComment.line,
+        body: warningComment.text,
+      }),
+      botDiffNoteDiscussion({
+        discussionId: 'disc-oldest',
+        noteId: 10,
+        file: warningComment.file,
+        line: warningComment.line,
+        body: warningComment.text,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.deleteBotAuthoredNotesInDiscussion).toHaveBeenCalledTimes(1);
+    expect(service.deleteBotAuthoredNotesInDiscussion).toHaveBeenCalledWith(
+      'disc-newer',
+      mockCurrentUserId,
+    );
+    expect(service.createMRDiscussion).not.toHaveBeenCalled();
+  });
+
+  it('same body at two different lines is two threads, not one', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+    const errorComment = commentForLint(touchFileError);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-line-11',
+        noteId: 5,
+        file: errorComment.file,
+        line: errorComment.line,
+        body: errorComment.text,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, configs);
+    await gitLab.report([touchFileError, touchFileWarning]);
+
+    expect(service.createMRDiscussion).toHaveBeenCalledTimes(1);
+    expect(service.createMRDiscussion).toHaveBeenCalledWith(
+      mockVersion,
+      warningComment.file,
+      warningComment.line,
+      warningComment.text,
+    );
+  });
+
+  it("deletes an outdated thread when every note in it is the bot's", async () => {
+    const service = new MrServiceMock();
+    const outdated = commentForLint(touchFileError);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-outdated',
+        noteId: 40,
+        file: outdated.file,
+        line: outdated.line,
+        body: outdated.text,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.deleteBotAuthoredNotesInDiscussion).toHaveBeenCalledWith(
+      'disc-outdated',
+      mockCurrentUserId,
+    );
+    expect(service.resolveDiscussion).not.toHaveBeenCalled();
+  });
+
+  it('resolves an outdated thread that another user replied to and deletes no note in it', async () => {
+    const service = new MrServiceMock();
+    service.listAllNotes.mockResolvedValue([]);
+    const outdated = commentForLint(touchFileError);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-replied',
+        noteId: 50,
+        file: outdated.file,
+        line: outdated.line,
+        body: outdated.text,
+        extraNotes: [
+          {
+            id: 51,
+            type: 'DiffNote',
+            system: false,
+            body: 'human reply',
+            author: { id: otherUserId },
+          },
+        ],
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.resolveDiscussion).toHaveBeenCalledWith('disc-replied');
+    expect(service.deleteBotAuthoredNotesInDiscussion).not.toHaveBeenCalled();
+    expect(service.deleteNote).not.toHaveBeenCalled();
+  });
+
+  it('leaves an outdated thread that is already resolved and has replies untouched', async () => {
+    const service = new MrServiceMock();
+    const outdated = commentForLint(touchFileError);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-done',
+        noteId: 60,
+        file: outdated.file,
+        line: outdated.line,
+        body: outdated.text,
+        resolved: true,
+        extraNotes: [
+          {
+            id: 61,
+            type: 'DiffNote',
+            system: false,
+            body: 'human reply',
+            author: { id: otherUserId },
+          },
+        ],
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.resolveDiscussion).not.toHaveBeenCalled();
+    expect(service.deleteBotAuthoredNotesInDiscussion).not.toHaveBeenCalled();
+  });
+
+  it('treats a thread whose position has no new line as outdated', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-null-line',
+        noteId: 70,
+        file: warningComment.file,
+        line: null,
+        body: warningComment.text,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.deleteBotAuthoredNotesInDiscussion).toHaveBeenCalledWith(
+      'disc-null-line',
+      mockCurrentUserId,
+    );
+    expect(service.createMRDiscussion).toHaveBeenCalledTimes(1);
+  });
+
+  it('never deletes a note authored by another user', async () => {
+    const service = new MrServiceMock();
+    service.listAllNotes.mockResolvedValue([]);
+    const outdated = commentForLint(touchFileError);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-human',
+        noteId: 80,
+        file: outdated.file,
+        line: outdated.line,
+        body: outdated.text,
+        extraNotes: [
+          {
+            id: 81,
+            type: 'DiffNote',
+            system: false,
+            body: 'human reply',
+            author: { id: otherUserId },
+          },
+        ],
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.deleteNote).not.toHaveBeenCalled();
+    expect(service.deleteBotAuthoredNotesInDiscussion).not.toHaveBeenCalled();
+  });
+
+  it('ignores threads started by another user and individual notes', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+
+    service.listAllDiscussions.mockResolvedValue([
+      {
+        id: 'disc-other-user',
+        individual_note: false,
+        notes: [
+          {
+            id: 90,
+            type: 'DiffNote',
+            system: false,
+            body: warningComment.text,
+            author: { id: otherUserId },
+            position: {
+              newPath: warningComment.file,
+              newLine: String(warningComment.line),
+            },
+          },
+        ],
+      },
+      {
+        id: 'disc-individual',
+        individual_note: true,
+        notes: [
+          {
+            id: 91,
+            type: 'DiffNote',
+            system: false,
+            body: warningComment.text,
+            author: { id: mockCurrentUserId },
+            position: {
+              newPath: warningComment.file,
+              newLine: String(warningComment.line),
+            },
+          },
+        ],
+      },
+    ]);
+
+    const gitLab = createGitLab(service, configs);
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.createMRDiscussion).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not treat inline notes as summary notes', async () => {
+    const service = new MrServiceMock();
+    const warningComment = commentForLint(touchFileWarning);
+    const existingSummaryComment =
+      '## CodeCoach reports 1 issue\n:rotating_light: 0 error\n:warning: 1 warning';
+
+    service.listAllNotes.mockResolvedValue([
+      {
+        id: 100,
+        author: { id: mockCurrentUserId },
+        system: false,
+        type: 'DiffNote',
+        body: warningComment.text,
+      },
+      {
+        id: 101,
+        author: { id: mockCurrentUserId },
+        system: false,
+        body: existingSummaryComment,
+      },
+    ]);
+
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-inline',
+        noteId: 100,
+        file: warningComment.file,
+        line: warningComment.line,
+        body: warningComment.text,
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, configs);
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.createNote).not.toHaveBeenCalled();
+    expect(service.createMRDiscussion).not.toHaveBeenCalled();
+  });
+
+  it('logs id and status and counts a failure when a delete returns 403', async () => {
+    const service = new MrServiceMock();
+    const warnSpy = jest.spyOn(Log, 'warn').mockImplementation();
+    const forbiddenError = new Error('Forbidden');
+    (forbiddenError as Error & { status: number }).status = 403;
+    service.deleteNote.mockRejectedValueOnce(forbiddenError);
+
+    service.listAllNotes.mockResolvedValue([
+      {
+        id: 403,
+        author: { id: mockCurrentUserId },
+        system: false,
+        body: 'stale summary',
+      },
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await gitLab.report([touchFileWarning]);
+
+    expect(service.deleteNote).toHaveBeenCalledWith(403);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it('skips with a warning when a delete or resolve returns 404', async () => {
+    const service = new MrServiceMock();
+    const warnSpy = jest.spyOn(Log, 'warn').mockImplementation();
+    const notFoundError = new Error('Not Found');
+    (notFoundError as Error & { status: number }).status = 404;
+    service.resolveDiscussion.mockRejectedValueOnce(notFoundError);
+
+    const outdated = commentForLint(touchFileError);
+    service.listAllDiscussions.mockResolvedValue([
+      botDiffNoteDiscussion({
+        discussionId: 'disc-missing',
+        noteId: 120,
+        file: outdated.file,
+        line: outdated.line,
+        body: outdated.text,
+        extraNotes: [
+          {
+            id: 121,
+            type: 'DiffNote',
+            system: false,
+            body: 'human reply',
+            author: { id: otherUserId },
+          },
+        ],
+      }),
+    ]);
+
+    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
+    await expect(gitLab.report([touchFileWarning])).resolves.toBe(true);
+
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 
   describe('Error Handling for Comment Deletion', () => {
@@ -164,12 +592,10 @@ describe('VCS: GitLab', () => {
       const service = new MrServiceMock();
       const configsWithRemoveOldComment = { ...configs, removeOldComment: true };
 
-      // Mock a 404 error for note deletion
       const notFoundError = new Error('Not Found');
       (notFoundError as Error & { status: number }).status = 404;
       service.deleteNote.mockRejectedValueOnce(notFoundError);
 
-      // Add an existing comment that should be deleted
       service.listAllNotes.mockResolvedValue([
         {
           id: 999,
@@ -181,7 +607,6 @@ describe('VCS: GitLab', () => {
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
 
-      // Should not throw error even when note deletion fails with 404
       await expect(gitLab.report([touchFileWarning])).resolves.toBe(true);
       expect(service.deleteNote).toHaveBeenCalled();
     });
@@ -190,38 +615,30 @@ describe('VCS: GitLab', () => {
       const service = new MrServiceMock();
       const configsWithRemoveOldComment = { ...configs, removeOldComment: true };
 
-      // Mock a 404 error for discussion deletion
-      const notFoundError = new Error('Not Found');
-      (notFoundError as Error & { status: number }).status = 404;
-      service.deleteDiscussion.mockRejectedValueOnce(notFoundError);
-
-      // Add an existing discussion that should be deleted
+      const outdated = commentForLint(touchFileError);
       service.listAllDiscussions.mockResolvedValue([
-        {
-          id: 'discussion-123',
-          notes: [
-            {
-              id: 456,
-              author: { id: mockCurrentUserId },
-              system: false,
-              body: 'outdated discussion comment',
-            },
-          ],
-        },
+        botDiffNoteDiscussion({
+          discussionId: 'discussion-123',
+          noteId: 456,
+          file: outdated.file,
+          line: outdated.line,
+          body: outdated.text,
+        }),
       ]);
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
 
-      // Should not throw error even when discussion deletion fails with 404
       await expect(gitLab.report([touchFileWarning])).resolves.toBe(true);
-      expect(service.deleteDiscussion).toHaveBeenCalled();
+      expect(service.deleteBotAuthoredNotesInDiscussion).toHaveBeenCalledWith(
+        'discussion-123',
+        mockCurrentUserId,
+      );
     });
 
     it('should continue processing when some comment deletions fail', async () => {
       const service = new MrServiceMock();
       const configsWithRemoveOldComment = { ...configs, removeOldComment: true };
 
-      // Mock multiple notes, some will fail to delete
       service.listAllNotes.mockResolvedValue([
         {
           id: 100,
@@ -237,7 +654,6 @@ describe('VCS: GitLab', () => {
         },
       ]);
 
-      // First deletion fails, second succeeds
       const notFoundError = new Error('Not Found');
       (notFoundError as Error & { status: number }).status = 404;
       service.deleteNote
@@ -246,7 +662,6 @@ describe('VCS: GitLab', () => {
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
 
-      // Should complete successfully despite partial failures
       await expect(gitLab.report([touchFileWarning])).resolves.toBe(true);
       expect(service.deleteNote).toHaveBeenCalledTimes(2);
     });
@@ -255,16 +670,15 @@ describe('VCS: GitLab', () => {
       const service = new MrServiceMock();
       const configsWithRemoveOldComment = { ...configs, removeOldComment: true };
 
-      // Mock notes with invalid IDs
       service.listAllNotes.mockResolvedValue([
         {
-          id: null, // Invalid ID
+          id: null,
           author: { id: mockCurrentUserId },
           system: false,
           body: 'comment with null id',
         },
         {
-          id: 'invalid-string-id', // Invalid ID type
+          id: 'invalid-string-id',
           author: { id: mockCurrentUserId },
           system: false,
           body: 'comment with string id',
@@ -273,9 +687,7 @@ describe('VCS: GitLab', () => {
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
 
-      // Should handle invalid IDs without attempting deletion
       await expect(gitLab.report([touchFileWarning])).resolves.toBe(true);
-      // deleteNote should not be called for invalid IDs
       expect(service.deleteNote).not.toHaveBeenCalled();
     });
 
@@ -283,43 +695,23 @@ describe('VCS: GitLab', () => {
       const service = new MrServiceMock();
       const configsWithRemoveOldComment = { ...configs, removeOldComment: true };
 
-      // Mock a discussion with notes
-      const mockDiscussion = {
-        id: 'discussion-456',
-        notes: [
-          { id: 10, author: { id: mockCurrentUserId } },
-          { id: 20, author: { id: mockCurrentUserId } },
-        ],
-      };
+      const outdated = commentForLint(touchFileError);
+      service.listAllDiscussions.mockResolvedValue([
+        botDiffNoteDiscussion({
+          discussionId: 'discussion-456',
+          noteId: 10,
+          file: outdated.file,
+          line: outdated.line,
+          body: outdated.text,
+        }),
+      ]);
 
-      service.listAllDiscussions.mockResolvedValue([mockDiscussion]);
-
-      // Mock discussion show to return the discussion
-      const mockMRService = service as MrServiceMock & {
-        api: {
-          MergeRequestDiscussions: {
-            show: jest.Mock;
-          };
-          MergeRequestNotes: {
-            remove: jest.Mock;
-          };
-        };
-      };
-      mockMRService.api = {
-        MergeRequestDiscussions: {
-          show: jest.fn().mockResolvedValue(mockDiscussion),
-        },
-        MergeRequestNotes: {
-          remove: jest
-            .fn()
-            .mockRejectedValueOnce(new Error('Not Found')) // First note fails
-            .mockResolvedValueOnce(undefined), // Second note succeeds
-        },
-      };
+      const notFoundError = new Error('Not Found');
+      (notFoundError as Error & { status: number }).status = 404;
+      service.deleteBotAuthoredNotesInDiscussion.mockRejectedValueOnce(notFoundError);
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
 
-      // Should complete successfully despite partial note deletion failures
       await expect(gitLab.report([touchFileWarning])).resolves.toBe(true);
     });
 
@@ -327,10 +719,8 @@ describe('VCS: GitLab', () => {
       const service = new MrServiceMock();
       const configsWithRemoveOldComment = { ...configs, removeOldComment: true };
 
-      // Spy on console to capture log messages
       const consoleSpy = jest.spyOn(console, 'warn').mockImplementation();
 
-      // Mock a 404 error
       const notFoundError = new Error('Not Found');
       (notFoundError as Error & { status: number }).status = 404;
       service.deleteNote.mockRejectedValueOnce(notFoundError);
@@ -346,9 +736,6 @@ describe('VCS: GitLab', () => {
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
       await gitLab.report([touchFileWarning]);
-
-      // Should log warning about failed deletion
-      // Note: The actual log message will depend on the Winston logger configuration
 
       consoleSpy.mockRestore();
     });
