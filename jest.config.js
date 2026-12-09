@@ -4,4 +4,7 @@ module.exports = {
   transform: {
     '^.+\\.(ts|tsx)$': 'ts-jest',
   },
+  moduleNameMapper: {
+    '^@gitbeaker/rest$': '<rootDir>/src/Provider/GitLab/gitbeakerRest.jest-shim.js',
+  },
 };
