@@ -107,7 +107,7 @@ export class GitLabMRService implements IGitLabMRService {
     discussionId: string,
     botUserId: number,
   ): Promise<void> {
-    const discussion = await this.getDiscussionOrSkipOnNotFound(discussionId, 'deletion');
+    const discussion = await this.getDiscussionOrSkipOnNotFound(discussionId);
     if (!discussion?.notes?.length) {
       return;
     }
@@ -144,7 +144,6 @@ export class GitLabMRService implements IGitLabMRService {
 
   private async getDiscussionOrSkipOnNotFound(
     discussionId: string,
-    action: 'deletion' | 'resolve',
   ): Promise<GitLabDiscussion | undefined> {
     try {
       return (await this.api.MergeRequestDiscussions.show(
@@ -153,7 +152,10 @@ export class GitLabMRService implements IGitLabMRService {
         discussionId,
       )) as GitLabDiscussion;
     } catch (error: unknown) {
-      if (this.logDiscussionShowNotFound(discussionId, action, error)) {
+      if (isNotFoundGitbeakerError(error)) {
+        Log.warn(`Discussion ${discussionId} not found, skipping deletion`, {
+          status: 404,
+        });
         return undefined;
       }
       Log.warn(`Failed to show discussion ${discussionId}`, {
@@ -162,21 +164,6 @@ export class GitLabMRService implements IGitLabMRService {
       });
       throw error;
     }
-  }
-
-  private logDiscussionShowNotFound(
-    discussionId: string,
-    action: 'deletion' | 'resolve',
-    error: unknown,
-  ): boolean {
-    if (!isNotFoundGitbeakerError(error)) {
-      return false;
-    }
-    const verb = action === 'deletion' ? 'skipping deletion' : 'skipping resolve';
-    Log.warn(`Discussion ${discussionId} not found, ${verb}`, {
-      status: 404,
-    });
-    return true;
   }
 
   // github can do someone fancy shit here we cant
