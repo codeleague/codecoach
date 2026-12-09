@@ -1,3 +1,18 @@
+jest.mock('../../Config', () => ({
+  configs: {
+    vcs: 'gitlab',
+    gitlabProjectId: 1,
+    gitlabMrIid: 1,
+    gitlabHost: 'https://gitlab.example.com',
+    gitlabToken: 'token',
+    buildLogFile: [],
+    output: 'build.json',
+    removeOldComment: false,
+    failOnWarnings: false,
+    suppressRules: [],
+  },
+}));
+
 import { GitLabDiscussion, IGitLabMRService } from './IGitLabMRService';
 import {
   mockTouchDiff,
@@ -7,14 +22,21 @@ import {
   untouchedWarning,
 } from '../mockData';
 import { MergeRequestDiffVersionsSchema, MergeRequestNoteSchema } from '@gitbeaker/core';
-import { ConfigArgument } from '../../Config';
+import type { ConfigArgument } from '../../Config';
 import { VCSEngine } from '../CommonVCS/VCSEngine';
 import { GitLabAdapter } from './GitLabAdapter';
 import { AnalyzerBot } from '../../AnalyzerBot/AnalyzerBot';
 import { LintItem } from '../../Parser';
 import { Log } from '../../Logger';
+import { GitLabMRService } from './GitLabMRService';
 
 const mockCurrentUserId = 123456;
+
+function gitbeakerHttpError(message: string, status: number): Error {
+  return Object.assign(new Error(message), {
+    cause: { response: { status } },
+  });
+}
 const otherUserId = 999001;
 
 const mockNotes = [
@@ -83,8 +105,8 @@ function botDiffNoteDiscussion(options: {
     body: options.body,
     author: { id: mockCurrentUserId },
     position: {
-      newPath: options.file,
-      newLine: options.line === null ? null : String(options.line),
+      new_path: options.file,
+      new_line: options.line === null ? null : options.line,
     },
     resolvable: options.resolvable ?? true,
     resolved: options.resolved ?? false,
@@ -459,8 +481,8 @@ describe('VCS: GitLab', () => {
             body: warningComment.text,
             author: { id: otherUserId },
             position: {
-              newPath: warningComment.file,
-              newLine: String(warningComment.line),
+              new_path: warningComment.file,
+              new_line: warningComment.line,
             },
           },
         ],
@@ -476,8 +498,8 @@ describe('VCS: GitLab', () => {
             body: warningComment.text,
             author: { id: mockCurrentUserId },
             position: {
-              newPath: warningComment.file,
-              newLine: String(warningComment.line),
+              new_path: warningComment.file,
+              new_line: warningComment.line,
             },
           },
         ],
@@ -530,12 +552,23 @@ describe('VCS: GitLab', () => {
   });
 
   it('logs id and status and counts a failure when a delete returns 403', async () => {
-    const service = new MrServiceMock();
     const warnSpy = jest.spyOn(Log, 'warn').mockImplementation();
-    const forbiddenError = new Error('Forbidden');
-    (forbiddenError as Error & { status: number }).status = 403;
-    service.deleteNote.mockRejectedValueOnce(forbiddenError);
+    const mrService = new GitLabMRService();
+    ((mrService as unknown) as {
+      api: { MergeRequestNotes: { remove: jest.Mock } };
+    }).api = {
+      MergeRequestNotes: {
+        remove: jest.fn().mockRejectedValue(gitbeakerHttpError('Forbidden', 403)),
+      },
+    };
 
+    await expect(mrService.deleteNote(403)).rejects.toThrow('Forbidden');
+    const warnCalls = (warnSpy as jest.Mock).mock.calls as unknown[][];
+    const deleteWarn = warnCalls.find((call) => call[0] === 'Failed to delete note 403');
+    expect(deleteWarn?.[1]).toMatchObject({ status: 403 });
+
+    const service = new MrServiceMock();
+    service.deleteNote.mockRejectedValueOnce(gitbeakerHttpError('Forbidden', 403));
     service.listAllNotes.mockResolvedValue([
       {
         id: 403,
@@ -549,41 +582,58 @@ describe('VCS: GitLab', () => {
     await gitLab.report([touchFileWarning]);
 
     expect(service.deleteNote).toHaveBeenCalledWith(403);
-    expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
   });
 
   it('skips with a warning when a delete or resolve returns 404', async () => {
-    const service = new MrServiceMock();
     const warnSpy = jest.spyOn(Log, 'warn').mockImplementation();
-    const notFoundError = new Error('Not Found');
-    (notFoundError as Error & { status: number }).status = 404;
-    service.resolveDiscussion.mockRejectedValueOnce(notFoundError);
+    const warnCalls = () => (warnSpy as jest.Mock).mock.calls as unknown[][];
 
-    const outdated = commentForLint(touchFileError);
-    service.listAllDiscussions.mockResolvedValue([
-      botDiffNoteDiscussion({
-        discussionId: 'disc-missing',
-        noteId: 120,
-        file: outdated.file,
-        line: outdated.line,
-        body: outdated.text,
-        extraNotes: [
-          {
-            id: 121,
-            type: 'DiffNote',
-            system: false,
-            body: 'human reply',
-            author: { id: otherUserId },
-          },
-        ],
-      }),
-    ]);
+    const resolveService = new GitLabMRService();
+    ((resolveService as unknown) as {
+      api: { MergeRequestDiscussions: { resolve: jest.Mock } };
+    }).api = {
+      MergeRequestDiscussions: {
+        resolve: jest.fn().mockRejectedValue(gitbeakerHttpError('Not Found', 404)),
+      },
+    };
+    await resolveService.resolveDiscussion('disc-missing-resolve');
+    const resolveWarn = warnCalls().find(
+      (call) => call[0] === 'Discussion disc-missing-resolve not found, skipping resolve',
+    );
+    expect(resolveWarn?.[1]).toMatchObject({ status: 404 });
 
-    const gitLab = createGitLab(service, { ...configs, removeOldComment: true });
-    await expect(gitLab.report([touchFileWarning])).resolves.toBe(true);
+    const showService = new GitLabMRService();
+    ((showService as unknown) as {
+      api: { MergeRequestDiscussions: { show: jest.Mock } };
+    }).api = {
+      MergeRequestDiscussions: {
+        show: jest.fn().mockRejectedValue(gitbeakerHttpError('Not Found', 404)),
+      },
+    };
+    await showService.deleteBotAuthoredNotesInDiscussion(
+      'disc-missing-show',
+      mockCurrentUserId,
+    );
+    const showWarn = warnCalls().find((call) =>
+      String(call[0]).includes('disc-missing-show not found, skipping deletion'),
+    );
+    expect(showWarn?.[1]).toMatchObject({ status: 404 });
 
-    expect(warnSpy).toHaveBeenCalled();
+    const deleteService = new GitLabMRService();
+    ((deleteService as unknown) as {
+      api: { MergeRequestNotes: { remove: jest.Mock } };
+    }).api = {
+      MergeRequestNotes: {
+        remove: jest.fn().mockRejectedValue(gitbeakerHttpError('Not Found', 404)),
+      },
+    };
+    await deleteService.deleteNote(4041);
+    const noteWarn = warnCalls().find(
+      (call) => call[0] === 'Note 4041 not found, skipping deletion',
+    );
+    expect(noteWarn?.[1]).toMatchObject({ status: 404 });
+
     warnSpy.mockRestore();
   });
 
@@ -592,9 +642,7 @@ describe('VCS: GitLab', () => {
       const service = new MrServiceMock();
       const configsWithRemoveOldComment = { ...configs, removeOldComment: true };
 
-      const notFoundError = new Error('Not Found');
-      (notFoundError as Error & { status: number }).status = 404;
-      service.deleteNote.mockRejectedValueOnce(notFoundError);
+      service.deleteNote.mockRejectedValueOnce(gitbeakerHttpError('Not Found', 404));
 
       service.listAllNotes.mockResolvedValue([
         {
@@ -654,10 +702,8 @@ describe('VCS: GitLab', () => {
         },
       ]);
 
-      const notFoundError = new Error('Not Found');
-      (notFoundError as Error & { status: number }).status = 404;
       service.deleteNote
-        .mockRejectedValueOnce(notFoundError)
+        .mockRejectedValueOnce(gitbeakerHttpError('Not Found', 404))
         .mockResolvedValueOnce(undefined);
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
@@ -706,9 +752,9 @@ describe('VCS: GitLab', () => {
         }),
       ]);
 
-      const notFoundError = new Error('Not Found');
-      (notFoundError as Error & { status: number }).status = 404;
-      service.deleteBotAuthoredNotesInDiscussion.mockRejectedValueOnce(notFoundError);
+      service.deleteBotAuthoredNotesInDiscussion.mockRejectedValueOnce(
+        gitbeakerHttpError('Not Found', 404),
+      );
 
       const gitLab = createGitLab(service, configsWithRemoveOldComment);
 
@@ -721,9 +767,7 @@ describe('VCS: GitLab', () => {
 
       const consoleSpy = jest.spyOn(console, 'warn').mockImplementation();
 
-      const notFoundError = new Error('Not Found');
-      (notFoundError as Error & { status: number }).status = 404;
-      service.deleteNote.mockRejectedValueOnce(notFoundError);
+      service.deleteNote.mockRejectedValueOnce(gitbeakerHttpError('Not Found', 404));
 
       service.listAllNotes.mockResolvedValue([
         {
