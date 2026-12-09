@@ -1,17 +1,41 @@
 import { MergeRequestNoteSchema, MergeRequestDiffVersionsSchema } from '@gitbeaker/core';
 import { Diff } from '../../Git/@types/PatchTypes';
 
+export interface GitLabDiscussionNotePosition {
+  newPath?: string;
+  newLine?: string | null;
+  oldPath?: string;
+}
+
+export interface GitLabDiscussionNote {
+  id: number;
+  type?: string;
+  body: string;
+  system: boolean;
+  author: { id: number };
+  position?: GitLabDiscussionNotePosition;
+  resolvable?: boolean;
+  resolved?: boolean;
+}
+
+export interface GitLabDiscussion {
+  id: string;
+  individual_note: boolean;
+  resolvable?: boolean;
+  resolved?: boolean;
+  notes?: GitLabDiscussionNote[];
+}
+
 export interface IGitLabMRService {
   createNote(note: string): Promise<void>;
   listAllNotes(): Promise<MergeRequestNoteSchema[]>;
   deleteNote(noteId: number): Promise<void>;
-  listAllDiscussions(): Promise<
-    Array<{
-      id: string;
-      notes?: Array<{ id: number; author: { id: number }; body: string }>;
-    }>
-  >;
-  deleteDiscussion(discussionId: string): Promise<void>;
+  listAllDiscussions(): Promise<GitLabDiscussion[]>;
+  deleteBotAuthoredNotesInDiscussion(
+    discussionId: string,
+    botUserId: number,
+  ): Promise<void>;
+  resolveDiscussion(discussionId: string): Promise<void>;
   getCurrentUserId(): Promise<number>;
   diff(): Promise<Diff[]>;
   getLatestVersion(): Promise<MergeRequestDiffVersionsSchema>;

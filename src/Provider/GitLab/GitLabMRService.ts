@@ -1,6 +1,6 @@
 import { Diff } from '../../Git/@types/PatchTypes';
 import { getPatch } from '../../Git/utils/patchProcessor';
-import { IGitLabMRService } from './IGitLabMRService';
+import { GitLabDiscussion, IGitLabMRService } from './IGitLabMRService';
 import {
   MergeRequestNoteSchema,
   MergeRequestDiffVersionsSchema,
@@ -71,85 +71,65 @@ export class GitLabMRService implements IGitLabMRService {
         Log.warn(`Note ${noteId} not found, skipping deletion`);
         return;
       }
-      Log.error(`Failed to delete note ${noteId}`, { error: errorObj.message });
+      Log.warn(`Failed to delete note ${noteId}`, {
+        status: errorObj.status,
+        error: errorObj.message,
+      });
       throw error;
     }
   }
 
-  async listAllDiscussions(): Promise<
-    Array<{
-      id: string;
-      notes?: Array<{ id: number; author: { id: number }; body: string }>;
-    }>
-  > {
-    return await this.api.MergeRequestDiscussions.all(this.projectId, this.mrIid);
-  }
-
-  async deleteDiscussion(discussionId: string): Promise<void> {
-    try {
-      const discussion = await this.getDiscussion(discussionId);
-      await this.deleteDiscussionNotes(discussion, discussionId);
-    } catch (error: unknown) {
-      this.handleDiscussionDeletionError(error, discussionId);
-    }
-  }
-
-  private async getDiscussion(
-    discussionId: string,
-  ): Promise<{ notes?: Array<{ id: number }> }> {
-    return await this.api.MergeRequestDiscussions.show(
+  async listAllDiscussions(): Promise<GitLabDiscussion[]> {
+    return (await this.api.MergeRequestDiscussions.all(
       this.projectId,
       this.mrIid,
-      discussionId,
-    );
+    )) as GitLabDiscussion[];
   }
 
-  private async deleteDiscussionNotes(
-    discussion: { notes?: Array<{ id: number }> },
+  async deleteBotAuthoredNotesInDiscussion(
     discussionId: string,
+    botUserId: number,
   ): Promise<void> {
+    const discussion = await this.getDiscussion(discussionId);
     if (!discussion.notes || discussion.notes.length === 0) {
       return;
     }
 
-    const deletePromises = discussion.notes.map(async (note: { id: number }) => {
-      try {
+    for (const note of discussion.notes) {
+      if (note.author.id === botUserId) {
         await this.deleteNoteWithErrorHandling(note.id);
-        return { success: true };
-      } catch (error) {
-        return { success: false };
       }
-    });
-
-    const results = await Promise.all(deletePromises);
-    this.logDeletionResults(results, discussion.notes.length, discussionId);
+    }
   }
 
-  private logDeletionResults(
-    results: Array<{ success: boolean }>,
-    totalNotes: number,
-    discussionId: string,
-  ): void {
-    const failed = results.filter((r) => !r.success).length;
-    if (failed > 0) {
-      Log.warn(
-        `Failed to delete ${failed}/${totalNotes} notes in discussion ${discussionId}`,
+  async resolveDiscussion(discussionId: string): Promise<void> {
+    try {
+      await this.api.MergeRequestDiscussions.resolve(
+        this.projectId,
+        this.mrIid,
+        discussionId,
+        true,
       );
+    } catch (error: unknown) {
+      const errorObj = error as { message?: string; status?: number };
+      if (errorObj.message === 'Not Found' || errorObj.status === 404) {
+        Log.warn(`Discussion ${discussionId} not found, skipping resolve`);
+        return;
+      }
+      Log.warn(`Failed to resolve discussion ${discussionId}`, {
+        status: errorObj.status,
+        error: errorObj.message,
+      });
+      throw error;
     }
   }
 
-  private handleDiscussionDeletionError(error: unknown, discussionId: string): void {
-    const errorObj = error as { message?: string; status?: number };
-
-    if (errorObj.message === 'Not Found' || errorObj.status === 404) {
-      Log.warn(`Discussion ${discussionId} not found, skipping deletion`);
-      return;
-    }
-
-    Log.error(`Failed to delete discussion ${discussionId}`, {
-      error: errorObj.message || String(error),
-    });
-    throw error;
+  private async getDiscussion(discussionId: string): Promise<GitLabDiscussion> {
+    return (await this.api.MergeRequestDiscussions.show(
+      this.projectId,
+      this.mrIid,
+      discussionId,
+    )) as GitLabDiscussion;
   }
 
   // github can do someone fancy shit here we cant
